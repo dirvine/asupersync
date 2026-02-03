@@ -6,8 +6,40 @@
 //! - Panic handling in branches
 //! - Proper resource cleanup
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::Mutex;
+
+struct CompletionTracker {
+    order: Arc<Mutex<Vec<u32>>>,
+    id: u32,
+}
+
+impl Drop for CompletionTracker {
+    fn drop(&mut self) {
+        self.order.lock().unwrap().push(self.id);
+    }
+}
+
+struct CleanupGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        self.flag.store(true, Ordering::SeqCst);
+    }
+}
+
+struct ResourceDropGuard {
+    freed: Arc<AtomicBool>,
+}
+
+impl Drop for ResourceDropGuard {
+    fn drop(&mut self) {
+        self.freed.store(true, Ordering::SeqCst);
+    }
+}
 
 /// Test that join waits for all branches to complete.
 #[test]
@@ -36,7 +68,7 @@ fn test_join_all_complete() {
 /// Test that join collects results from all branches.
 #[test]
 fn test_join_collects_results() {
-    let results: Vec<i32> = vec![1, 2, 3];
+    let results = [1, 2, 3];
 
     // Simulate join collecting results
     let sum: i32 = results.iter().sum();
@@ -47,18 +79,7 @@ fn test_join_collects_results() {
 /// Test join with different completion times.
 #[test]
 fn test_join_different_completion_times() {
-    let completion_order = Arc::new(std::sync::Mutex::new(Vec::new()));
-
-    struct CompletionTracker {
-        order: Arc<std::sync::Mutex<Vec<u32>>>,
-        id: u32,
-    }
-
-    impl Drop for CompletionTracker {
-        fn drop(&mut self) {
-            self.order.lock().unwrap().push(self.id);
-        }
-    }
+    let completion_order = Arc::new(Mutex::new(Vec::new()));
 
     {
         // Simulate different completion orders
@@ -76,8 +97,8 @@ fn test_join_different_completion_times() {
         };
     }
 
-    let order = completion_order.lock().unwrap();
-    assert_eq!(order.len(), 3, "All should complete");
+    let order_len = completion_order.lock().unwrap().len();
+    assert_eq!(order_len, 3, "All should complete");
 }
 
 /// Test join with one branch returning error.
@@ -88,43 +109,31 @@ fn test_join_with_error() {
         Branch2Failed,
     }
 
-    fn branch1() -> Result<i32, TestError> {
-        Ok(1)
+    fn branch1() -> i32 {
+        1
     }
 
     fn branch2() -> Result<i32, TestError> {
         Err(TestError::Branch2Failed)
     }
 
-    fn branch3() -> Result<i32, TestError> {
-        Ok(3)
+    fn branch3() -> i32 {
+        3
     }
 
     // Simulate join collecting results
-    let results = vec![branch1(), branch2(), branch3()];
+    let results = [Ok(branch1()), branch2(), Ok(branch3())];
 
     // At least one error means overall failure
-    let has_error = results.iter().any(|r| r.is_err());
+    let has_error = results.iter().any(Result::is_err);
     assert!(has_error, "Join should detect error in branches");
 }
 
 /// Test join cleanup on early exit.
 #[test]
 fn test_join_cleanup_on_early_exit() {
-    use std::sync::atomic::AtomicBool;
-
     let cleaned1 = Arc::new(AtomicBool::new(false));
     let cleaned2 = Arc::new(AtomicBool::new(false));
-
-    struct CleanupGuard {
-        flag: Arc<AtomicBool>,
-    }
-
-    impl Drop for CleanupGuard {
-        fn drop(&mut self) {
-            self.flag.store(true, Ordering::SeqCst);
-        }
-    }
 
     {
         let _guard1 = CleanupGuard {
@@ -173,22 +182,10 @@ fn test_join_preserves_values() {
 /// Test that join doesn't leak resources on success.
 #[test]
 fn test_join_no_resource_leak() {
-    use std::sync::atomic::AtomicBool;
-
     let resource_freed = Arc::new(AtomicBool::new(false));
 
-    struct Resource {
-        freed: Arc<AtomicBool>,
-    }
-
-    impl Drop for Resource {
-        fn drop(&mut self) {
-            self.freed.store(true, Ordering::SeqCst);
-        }
-    }
-
     {
-        let _resource = Resource {
+        let _resource = ResourceDropGuard {
             freed: Arc::clone(&resource_freed),
         };
         // Resource used in join branch

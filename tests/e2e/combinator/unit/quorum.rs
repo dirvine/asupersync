@@ -9,6 +9,36 @@
 use crate::e2e::combinator::util::{DrainFlag, DrainTracker, NeverComplete};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::Mutex;
+
+struct TimedCompletion {
+    order: Arc<Mutex<Vec<u32>>>,
+    id: u32,
+}
+
+impl TimedCompletion {
+    fn complete(&self) {
+        self.order.lock().unwrap().push(self.id);
+    }
+}
+
+struct ResultGuard {
+    preserved: Arc<AtomicBool>,
+}
+
+impl Drop for ResultGuard {
+    fn drop(&mut self) {
+        // Results should be preserved, not dropped.
+        assert!(
+            self.preserved.load(Ordering::SeqCst),
+            "Result should be preserved before cleanup"
+        );
+    }
+}
+
+struct Vote {
+    weight: u32,
+}
 
 /// Test basic quorum (2 of 3).
 #[test]
@@ -24,12 +54,7 @@ fn test_quorum_2_of_3() {
     completions.fetch_add(1, Ordering::SeqCst);
 
     let count = completions.load(Ordering::SeqCst);
-    assert!(
-        count >= required,
-        "Quorum reached: {} >= {}",
-        count,
-        required
-    );
+    assert!(count >= required, "Quorum reached: {count} >= {required}");
     assert!(count <= total);
 }
 
@@ -96,9 +121,7 @@ fn test_quorum_cancels_remaining() {
     let remaining2 = DrainFlag::new();
 
     {
-        // Quorum branches (completed)
-        let _success1 = 1;
-        let _success2 = 2;
+        // Quorum branches (completed).
         // Remaining branches (cancelled)
         let _r1 = DrainTracker::new(NeverComplete, Arc::clone(&remaining1));
         let _r2 = DrainTracker::new(NeverComplete, Arc::clone(&remaining2));
@@ -111,13 +134,17 @@ fn test_quorum_cancels_remaining() {
 /// Test quorum result collection.
 #[test]
 fn test_quorum_collects_results() {
-    let results: Vec<i32> = vec![10, 20, 30];
+    let results = [10, 20, 30];
     let required = 2;
 
     // Collect first N results that complete
     let quorum_results: Vec<i32> = results.into_iter().take(required).collect();
 
-    assert_eq!(quorum_results.len(), required);
+    assert_eq!(
+        quorum_results,
+        vec![10, 20],
+        "Collect first {required} results"
+    );
 }
 
 /// Test quorum with mixed success/failure.
@@ -129,7 +156,7 @@ fn test_quorum_mixed_outcomes() {
         Failure,
     }
 
-    let outcomes = vec![
+    let outcomes = [
         Outcome::Success(1),
         Outcome::Failure,
         Outcome::Success(2),
@@ -138,36 +165,21 @@ fn test_quorum_mixed_outcomes() {
     ];
 
     let required = 2;
-    let successes: Vec<_> = outcomes
+    let success_count = outcomes
         .iter()
         .filter(|o| matches!(o, Outcome::Success(_)))
         .take(required)
-        .collect();
+        .count();
 
-    assert_eq!(
-        successes.len(),
-        required,
-        "Should collect required successes"
-    );
+    assert_eq!(success_count, required, "Should collect required successes");
 }
 
 /// Test quorum timing (who contributes).
 #[test]
 fn test_quorum_timing() {
-    let completion_order = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let completion_order = Arc::new(Mutex::new(Vec::new()));
 
-    struct TimedCompletion {
-        order: Arc<std::sync::Mutex<Vec<u32>>>,
-        id: u32,
-    }
-
-    impl TimedCompletion {
-        fn complete(&self) {
-            self.order.lock().unwrap().push(self.id);
-        }
-    }
-
-    let completions = vec![
+    let completions = [
         TimedCompletion {
             order: Arc::clone(&completion_order),
             id: 3,
@@ -187,8 +199,8 @@ fn test_quorum_timing() {
     completions[1].complete();
     // Third not needed for quorum of 2
 
-    let order = completion_order.lock().unwrap();
-    assert_eq!(order.len(), 2, "Only quorum contributors recorded");
+    let order_len = completion_order.lock().unwrap().len();
+    assert_eq!(order_len, 2, "Only quorum contributors recorded");
 }
 
 /// Test quorum with 1 of N (first success).
@@ -204,7 +216,7 @@ fn test_quorum_1_of_n() {
 #[test]
 fn test_quorum_n_of_n() {
     // Quorum of N out of N is essentially join
-    let all_completed = vec![1, 2, 3, 4, 5];
+    let all_completed = [1, 2, 3, 4, 5];
     let required = 5;
 
     assert_eq!(
@@ -248,20 +260,6 @@ fn test_quorum_error_handling() {
 fn test_quorum_preserves_results() {
     let result_preserved = Arc::new(AtomicBool::new(false));
 
-    struct ResultGuard {
-        preserved: Arc<AtomicBool>,
-    }
-
-    impl Drop for ResultGuard {
-        fn drop(&mut self) {
-            // Results should be preserved, not dropped
-            assert!(
-                self.preserved.load(Ordering::SeqCst),
-                "Result should be preserved before cleanup"
-            );
-        }
-    }
-
     result_preserved.store(true, Ordering::SeqCst);
 
     {
@@ -274,11 +272,7 @@ fn test_quorum_preserves_results() {
 /// Test quorum with weighted votes.
 #[test]
 fn test_quorum_weighted() {
-    struct Vote {
-        weight: u32,
-    }
-
-    let votes = vec![Vote { weight: 1 }, Vote { weight: 2 }, Vote { weight: 1 }];
+    let votes = [Vote { weight: 1 }, Vote { weight: 2 }, Vote { weight: 1 }];
 
     let total_weight: u32 = votes.iter().map(|v| v.weight).sum();
     let required_weight = 3;
